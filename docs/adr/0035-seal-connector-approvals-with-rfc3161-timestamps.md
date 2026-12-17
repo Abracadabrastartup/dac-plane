@@ -1,6 +1,6 @@
 # ADR-0035: Seal connector approvals with RFC 3161 timestamps
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-16
 - Issue: [#209](https://github.com/dac-plane/dac-plane/issues/209)
 - Refines: [ADR-0022](0022-govern-connectors-at-a-control-plane-gateway.md)
