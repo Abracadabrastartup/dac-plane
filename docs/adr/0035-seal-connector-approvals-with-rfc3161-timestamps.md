@@ -3,6 +3,7 @@
 - Status: Proposed
 - Date: 2026-12-16
 - Issue: [#209](https://github.com/dac-plane/dac-plane/issues/209)
+- Refines: [ADR-0022](0022-govern-connectors-at-a-control-plane-gateway.md)
 
 ## Context
 
@@ -13,9 +14,13 @@ itself. An RFC 3161 token from a time-stamping authority (TSA) gives a time
 that dac-plane can't move: the approval existed no later than the token's
 `genTime`.
 
-Three facts in the current code shape the design. `decide` issues the
+Four facts in the current code shape the design. `decide` issues the
 allow-once or standing grant for an approval in the decision's transaction
-(`internal/application/attention.go`). `callConnector` retires a one-time
+(`internal/application/attention.go`), and the grant expires with the
+approval request, at most ten minutes after the call asked for approval.
+`callConnector` also issues a standing grant on its own, with no decision,
+when the connection grant's permission is `always`
+(`internal/application/connector_call.go`). `callConnector` retires a one-time
 grant when it authorizes the call, so the stored grant row stops matching
 the bytes that were sealed (`internal/application/connector_call.go`). The
 connector path records a `ConnectorResult` and emits no `EnforcementReceipt`;
@@ -32,29 +37,37 @@ configuration. No contract or schema names a TSA or any public log.
 `contracts.CanonicalJSON` produces:
 
 1. **A, the grant as issued.** The `AuthorityGrant` from `decide`, before any
-   `retired_at` or `revoked_at` is set.
+   `retired_at` or `revoked_at` is set. Only a grant that names a decision is
+   sealed. A grant that `callConnector` issues under an `always` permission
+   records no approval, so there is nothing to seal and no lower bound to
+   prove; the seal check skips it in every mode, and the customer sees that
+   the call ran on standing permission.
 2. **C, the `ConnectorResult`.** No new receipt type. The result's
    `operation_id` links it to the `ConnectorExecution` and to the one-time
    grant, which carry the same operation.
 
-**Where they are kept.** A new append-only table, `authority_seals`, keyed by
-tenant and record, holds the sealed bytes, the token, the token's `genTime`
-and the state (`pending`, `sealed` or `unsealed`). The grant table is not
-changed. A seal row is never updated after it reaches `sealed` or `unsealed`.
+**Where they are kept.** A new table, `authority_seals`, keyed by tenant and
+record, holds the sealed bytes, the token, the token's `genTime` and the
+state (`pending`, `sealed` or `unsealed`). The grant table is not changed. A
+row is inserted as `pending` and moves once, to `sealed` or `unsealed`; after
+that it never changes, and its bytes never change at all.
 
 **When.** `decide` inserts the grant and a `pending` seal row for A in the
-same transaction. The TSA request runs after commit, from the outbox, so no
-database transaction waits on the network. C is sealed the same way after
-the result is recorded.
+same transaction. A background worker picks up `pending` rows and makes the
+TSA request after commit, so no database transaction waits on the network.
+C is sealed the same way after the result is recorded.
 
 **Who checks before the call.** The gateway, in `callConnector`, before
 `identity.Authorize`. It loads A's seal and verifies the token over the
 stored bytes against the configured trust anchors. It also checks that those
 bytes decode to the grant being spent, with the same ID, operation,
 `input_digest` and scope. With `required`, a call whose approval is still
-`pending` or failed verification returns a retryable "approval not sealed"
-error, and the grant is not spent. With `best_effort`, the call proceeds,
-and a seal still `pending` at that point is marked `unsealed`. The customer
+`pending` returns a retryable "approval not sealed" error, and the grant is
+not spent. A token that fails verification, or a decision grant with no seal
+row at all, such as one issued before the tenant turned sealing on, will
+never verify: with `required` the call is denied, not retried, and needs a
+new approval. With `best_effort`, the call proceeds, and a seal still `pending`
+at that point, or missing, is recorded as `unsealed`. The customer
 then sees that this call has no proven lower bound. If no TSA answers for C,
 the result is sealed later, which only moves the upper bound later.
 
@@ -69,25 +82,34 @@ critical `timeStamping` extended key usage; and a chain to a configured
 anchor, valid at `genTime`. Revocation is not checked by default. A token is
 judged by the chain as it stood at `genTime`, and a TSA certificate revoked
 later for key compromise is handled by removing or replacing that anchor in
-configuration. An optional OCSP or CRL check can follow in a later record.
+configuration. Until then, the gateway accepts tokens from that signer.
+Removing an anchor is the only distrust path, and it distrusts every signer
+under that root, including tokens issued before the compromise. An optional
+OCSP or CRL check can follow in a later record.
 
-**What the customer checks.** The customer gets A and C with their tokens.
-From the effect's ID or URL in C's output, the customer fetches the effect
-from the provider directly, such as the comment from the GitHub API, and
-doesn't compare it against a bundled copy. The order holds when A's
-`genTime` is no later than the provider's `created_at`, the provider's
-`created_at` is no later than C's `genTime`, and the published body is the
-approved input.
+**What the customer checks.** The customer gets A and C with their tokens,
+and the approved input from the `ConnectorExecution`. The input must hash to
+A's `input_digest` before it is used. From the effect's ID or URL in C's
+output, the customer fetches the effect from the provider directly, such as
+the comment from the GitHub API, and doesn't compare it against a bundled
+copy. The order holds when A's `genTime` is no later than the provider's
+`created_at`, the provider's `created_at` is no later than C's `genTime`,
+and the published effect matches the approved input, such as the comment's
+body and its repository and issue number. The customer's verifier uses its
+own trust anchors and may check revocation itself; a token from a signer
+revoked for key compromise proves nothing about order.
 
 ## Consequences
 
 - Turning sealing on adds one TSA request per approval and one per result,
   both off the request path. With `required`, a TSA outage delays approved
-  connector calls until a seal arrives. It never spends a grant.
+  connector calls until a seal arrives. It never spends a grant, but it
+  doesn't extend one either: if the grant expires before the seal arrives,
+  the call is denied and needs a new approval.
 - The new table needs a migration. Existing tenants are unaffected until they
   turn sealing on.
-- Later records decide how the customer receives A, C and the tokens through
-  the Surface API, and whether runtime approvals in governed actions get the
+- Later records decide how the customer receives A, C, the approved input
+  and the tokens through the Surface API, and which principals may read them, and whether runtime approvals in governed actions get the
   same seal.
 - The order is proven only against the TSA's clock and the provider's
   `created_at`. A provider that lets the caller set that time doesn't give a
