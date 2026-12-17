@@ -88,16 +88,25 @@ under that root, including tokens issued before the compromise. An optional
 OCSP or CRL check can follow in a later record.
 
 **What the customer checks.** The customer gets A and C with their tokens,
-and the approved input from the `ConnectorExecution`. The input must hash to
-A's `input_digest` before it is used. From the effect's ID or URL in C's
+and the `ConnectorExecution` with the approved input. The evidence belongs
+to one call only when the execution's `grant_id` and `decision_id` are A's,
+its operation is C's `operation_id`, and, for an allow-once grant, A's
+`operation_id` is the same operation. The input must hash to A's
+`input_digest` before it is used. From the effect's ID or URL in C's
 output, the customer fetches the effect from the provider directly, such as
 the comment from the GitHub API, and doesn't compare it against a bundled
-copy. The order holds when A's `genTime` is no later than the provider's
-`created_at`, the provider's `created_at` is no later than C's `genTime`,
-and the published effect matches the approved input, such as the comment's
-body and its repository and issue number. The customer's verifier uses its
-own trust anchors and may check revocation itself; a token from a signer
-revoked for key compromise proves nothing about order.
+copy. The published effect must match the approved input, such as the
+comment's body and its repository and issue number.
+
+Each time is an interval, not a point. A token's time runs from `genTime`
+minus its `accuracy` to `genTime` plus its `accuracy`; a provider's time
+covers its precision, a whole second for GitHub's `created_at`. The order
+holds when A's latest time is no later than the provider's earliest time,
+and the provider's latest time is no later than C's earliest time. A token
+without `accuracy` gives no interval, so the order is reported as not
+proven, not as failed. The customer's verifier uses its own trust anchors
+and may check revocation itself; a token from a signer revoked for key
+compromise proves nothing about order.
 
 ## Consequences
 
